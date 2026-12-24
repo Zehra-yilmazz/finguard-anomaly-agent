@@ -64,10 +64,11 @@ def evaluate_db(db_path: Path = DB_PATH, expected_incidents=EXPECTED_INCIDENTS):
             matched_expected.add(matched_exp_idx)
             exp = expected_incidents[matched_exp_idx]
             exp_start = datetime.strptime(exp["start_ts"], TS_FMT)
-            delay_h = max(0.0, (inc_start - exp_start).total_seconds() / 3600.0)
+            # Saat dilimi ancak bittiginde degerlendirilebilir, bu yuzden +1 saat
+            delay_h = max(0.0, (inc_start - exp_start).total_seconds() / 3600.0 + 1)
             delays_hours.append(delay_h)
 
-            rc_ok = bool(detected_values & exp["expected_root_cause_values"])
+            rc_ok = detected_values == exp["expected_root_cause_values"]
             if rc_ok:
                 root_cause_hits += 1
             label = "TRUE_POSITIVE"
