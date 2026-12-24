@@ -17,22 +17,22 @@ In payment processing, raw decline rates are noisy and easily misread. A single 
 ## Architecture & Data Flow
 
 ```text
-sql/metrics.sql
+src/generate.py
       │
       ▼
-src/generate.py        ──▶  data/bank_data.db (SQLite)
-                                    │
-                                    ▼
-src/detect.py          ──▶  alert_log (two-proportion Z-test + dynamic window + filters)
-                                    │
-                                    ▼
-src/root_cause.py      ──▶  incident grouping & hierarchical root-cause signals
-                                    │
-                                    ▼
-src/evaluate.py        ──▶  TP / FP / ALL_SHADOW / TTD / root-cause report
-                                    │
-                                    ▼
-tests/test_pipeline.py ──▶  pytest verification suite
+data/bank_data.db (SQLite)
+      │
+      ▼
+src/detect.py  ◀── sql/metrics.sql
+      │
+      ▼
+alert_log (two-proportion Z-test + dynamic window + filters)
+      │
+      ├──▶ src/root_cause.py ──▶ root-cause signals + financial impact
+      │
+      └──▶ src/evaluate.py   ──▶ TP / FP / ALL_SHADOW / TTD / root-cause accuracy
+
+tests/test_pipeline.py: pytest checks for the pipeline
 ```
 
 ## Key Engineering Decisions & Trade-offs
@@ -51,19 +51,38 @@ tests/test_pipeline.py ──▶  pytest verification suite
 - **Recall:** Primary safety metric—measures whether real incidents were caught (`100.0%` on the benchmark outage).
 - **Precision (Excl. Shadow):** Measures operational signal quality without penalizing aggregate `ALL` echoes.
 - **Time-To-Detection (TTD):** Measures detection latency in hours from incident onset to first alert.
-- **Root-Cause Accuracy:** Verifies whether attributed signals (e.g., `v4.3`, `BankA`) point engineers to the right failure surface.
+- **Root-Cause Accuracy:** Passes only if the detected signals exactly match the injected ones (`v4.3` and `3DS Timeout`).
 
 ## v1.0 Verification Summary
 
 - **Test Suite:** `pytest -v` → `4 passed` (Z-test edge cases, consecutive incident grouping, `ALL_SHADOW` separation, and retry-recovery SQL check).
-- **Benchmark Scenario (`Mobile App` v4.3 Technical Outage):**
-  - **Recall:** `100.0%` (`1 / 1`)
-  - **Precision (Excl. Shadow):** Verified after eliminating the low-volume night false positive
-  - **TTD:** `1.0 hour`
-  - **Root-Cause Accuracy:** `100.0%`
+- **Benchmark Scenario (`Mobile App` v4.3 3DS outage, synthetic data, single seed):**
+  - **Recall:** 1 / 1
+  - **False positives:** 0 (one aggregate `ALL` echo reported separately)
+  - **TTD:** 2.0 hours
+  - **Root cause:** `3DS Timeout` + `v4.3`
 
-## Limitations & Roadmap (`v1.1+`)
+## Limitations
 
-- **Local Simulation Scope:** Currently uses SQLite and synthetic scenarios; production deployment requires multi-region ingestion, schema contracts, and stricter concurrency controls.
-- **Test Fixtures:** Integration checks currently reference local `data/bank_data.db`; migrating them to isolated `tmp_path` SQLite fixtures will speed up CI runs.
-- **Next Iterations:** Multi-incident scenarios, automated regression thresholds, GitHub Actions CI for `pytest`, and richer cross-channel correlation.
+- **Synthetic data:** All data is generated locally, and the results come from a single seed and a single incident.
+- **Threshold tuning:** Thresholds were chosen on the same scenario they are evaluated on.
+- **Aggregate echo:** The `ALL` echo still reports a spurious `BankA` signal.
+- **Financial impact:** It starts at the first alert and uses assumed commission and permanent-loss rates.
+- **Test fixtures:** Some tests depend on a local `data/bank_data.db` and pass without checking anything if it is missing.
+- **Production readiness:** SQLite simulation only; no live ingestion, schema contracts or concurrency controls.
+
+## Roadmap (`v1.1+`)
+
+- Isolated test databases with `tmp_path`
+- Multiple incidents, campaign traps and multi-seed evaluation
+- GitHub Actions CI for `pytest`
+- Streamlit dashboard
+
+## How to Run
+
+    pip install -r requirements.txt
+    python src/generate.py
+    python src/detect.py
+    python -m src.root_cause
+    python -m src.evaluate
+    python -m pytest
