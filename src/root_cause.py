@@ -6,6 +6,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "data" / "bank_data.db"
 TS_FMT = "%Y-%m-%d %H:%M:%S"
 
+# Varsayimlar (veriden olculmez)
+PERMANENT_LOSS_RATE = (0.60, 0.90)  # baska bir siparisle de geri donmeyen musteri payi
+COMMISSION_RATE = (0.015, 0.025)
+
 
 def group_incidents(alerts):
     """Ardışık (arada en fazla 1 saat olan) alarmları tek bir olayda gruplar."""
@@ -68,6 +72,19 @@ def _fetch_alert_timestamps(conn, scope, cat):
     return {r[0] for r in rows}
 
 
+def _to_rate_counts(rows, dim_cols):
+    """rows: (*boyutlar, adet, ret). Ret nedeni varsa payda, nedenden bagimsiz tum siparislerdir."""
+    keep = [i for i, c in enumerate(dim_cols) if c != "decline_reason"]
+    totals, declines = {}, {}
+    for r in rows:
+        key, n, k = tuple(r[:-2]), r[-2], r[-1]
+        group = tuple(key[i] for i in keep)
+        totals[group] = totals.get(group, 0) + n
+        declines[key] = declines.get(key, 0) + k
+    return {key: (totals[tuple(key[i] for i in keep)], k)
+            for key, k in declines.items() if all(v is not None for v in key)}
+
+
 def _build_baseline_rate_map(conn, inc, dim_cols, excluded_ts):
     """
     Olay penceresindeki saatlerle aynı haftanın günü ve aynı saat dilimine ait,
@@ -93,7 +110,7 @@ def _build_baseline_rate_map(conn, inc, dim_cols, excluded_ts):
         return {}
 
     cols_sql = ", ".join(dim_cols)
-    not_null_sql = " AND ".join(f"{c} IS NOT NULL" for c in dim_cols)
+    not_null_sql = " AND ".join(f"{c} IS NOT NULL" for c in dim_cols if c != "decline_reason") or "1=1"
     rows = conn.execute(
         f"""
         SELECT tx_timestamp, strftime('%w', tx_timestamp) AS dow, tx_hour, {cols_sql},
@@ -110,23 +127,12 @@ def _build_baseline_rate_map(conn, inc, dim_cols, excluded_ts):
     ).fetchall()
 
     allowed_pairs = {(r[0], int(r[1])) for r in dow_hour_rows}
-    totals = {}
-    declines = {}
-    n_dims = len(dim_cols)
-
-    for r in rows:
-        ts_str, dow, hr = r[0], r[1], int(r[2])
-        if ts_str in excluded_ts or (dow, hr) not in allowed_pairs:
-            continue
-        key = r[3 : 3 + n_dims]
-        total, dec_cnt = r[3 + n_dims], r[4 + n_dims]
-        totals[key] = totals.get(key, 0) + total
-        declines[key] = declines.get(key, 0) + dec_cnt
-
-    return {
-        key: (declines[key] / totals[key] if totals[key] > 0 else 0.0)
-        for key in totals
-    }
+    kept = [
+        (*r[3:-2], r[-2], r[-1])
+        for r in rows
+        if r[0] not in excluded_ts and (r[1], int(r[2])) in allowed_pairs
+    ]
+    return {key: k / n for key, (n, k) in _to_rate_counts(kept, dim_cols).items()}
 
 
 def analyze_dimension(conn, inc, dim_cols, excluded_ts=None):
@@ -142,7 +148,7 @@ def analyze_dimension(conn, inc, dim_cols, excluded_ts=None):
     scope_params = [] if scope == "ALL" else [scope]
 
     cols_sql = ", ".join(dim_cols)
-    not_null_sql = " AND ".join(f"{c} IS NOT NULL" for c in dim_cols)
+    not_null_sql = " AND ".join(f"{c} IS NOT NULL" for c in dim_cols if c != "decline_reason") or "1=1"
     n_dims = len(dim_cols)
 
     inc_rows = conn.execute(
@@ -161,9 +167,7 @@ def analyze_dimension(conn, inc, dim_cols, excluded_ts=None):
 
     base_map = _build_baseline_rate_map(conn, inc, dim_cols, excluded_ts)
     results = []
-    for r in inc_rows:
-        key = r[:n_dims]
-        total, dec_cnt = r[n_dims], r[n_dims + 1]
+    for key, (total, dec_cnt) in _to_rate_counts(inc_rows, dim_cols).items():
         exp_rate = base_map.get(key, 0.0)
         excess = dec_cnt - (total * exp_rate)
         if excess > 0:
@@ -180,42 +184,32 @@ def analyze_dimension(conn, inc, dim_cols, excluded_ts=None):
     return results
 
 
-def select_hierarchical_root_cause(conn, inc, excluded_ts, min_lift_ratio=0.25):
+def select_hierarchical_root_cause(conn, inc, excluded_ts, min_concentration=0.25):
     """
-    Önce tek boyutları kıyaslar; en güçlü boyutu seçer.
-    İkinci boyutu yalnızca fazla ret açıklayıcılığını anlamlı artırırsa ekler.
+    Bir degeri yalnizca fazla retteki payi, trafikteki payindan belirgin yuksekse raporlar.
+    Ret nedeni icin trafik payi olmadigindan fazla retin yaridan cogunu aciklamasi istenir.
     """
-    candidate_dims = ["decline_reason", "app_version", "bank"]
-    single_summaries = []
-
-    for dim in candidate_dims:
+    signals = []
+    for dim in ["decline_reason", "app_version", "bank"]:
         rows = analyze_dimension(conn, inc, [dim], excluded_ts=excluded_ts)
-        if rows:
-            single_summaries.append((dim, rows[0]))
-
-    if not single_summaries:
-        return None, []
-
-    primary_dim, primary_top = max(single_summaries, key=lambda x: x[1]["excess_dec"])
-    selected_dims = [primary_dim]
-    selected_top = primary_top
-
-    for extra_dim in candidate_dims:
-        if extra_dim == primary_dim:
+        if not rows:
             continue
-        combo_rows = analyze_dimension(conn, inc, [primary_dim, extra_dim], excluded_ts=excluded_ts)
-        if not combo_rows:
-            continue
-        combo_top = combo_rows[0]
-        # Hücre küçülmesini önlemek için en az 5 fazla ret ve anlamlı artış ister
-        if (
-            combo_top["excess_dec"] >= 5.0
-            and combo_top["excess_dec"] >= selected_top["excess_dec"] * (1.0 + min_lift_ratio)
-        ):
-            selected_dims = [primary_dim, extra_dim]
-            selected_top = combo_top
-
-    return selected_dims, single_summaries
+        top = rows[0]
+        excess_share = top["excess_dec"] / sum(r["excess_dec"] for r in rows)
+        if dim == "decline_reason":
+            concentrated = excess_share >= 0.5
+        else:
+            # rows yalnizca fazlaligi olan degerleri icerir; trafik tum pencereden sayilir
+            scope = inc["scope"]
+            all_traffic = conn.execute(
+                "SELECT COUNT(*) FROM payment_attempts WHERE attempt_no = 1 "
+                "AND tx_timestamp BETWEEN ? AND ?" + ("" if scope == "ALL" else " AND channel = ?"),
+                [inc["start_ts"], inc["end_ts"]] + ([] if scope == "ALL" else [scope]),
+            ).fetchone()[0]
+            concentrated = excess_share - top["total"] / all_traffic >= min_concentration
+        if concentrated and top["excess_dec"] >= 5:
+            signals.append((dim, top))
+    return [d for d, _ in signals] or None, signals
 
 
 def estimate_financial_impact(conn, inc):
@@ -245,11 +239,25 @@ def estimate_financial_impact(conn, inc):
         params,
     ).fetchone()
 
-    low_loss = lost_volume * 0.60 * 0.015
-    high_loss = lost_volume * 0.90 * 0.025
+    # Normalde de olacak retleri dus: yalnizca bazin uzerindeki pay krize yazilir
+    orders, declined = conn.execute(
+        f"""
+        SELECT COUNT(*), COALESCE(SUM(a.status = 'DECLINED' AND a.decline_category = ?), 0)
+        FROM payment_attempts a
+        WHERE a.attempt_no = 1 AND a.tx_timestamp BETWEEN ? AND ? {where_scope}
+        """,
+        [cat, inc["start_ts"], inc["end_ts"]] + ([] if scope == "ALL" else [scope]),
+    ).fetchone()
+    expected = orders * inc["baseline_rate"]
+    excess_share = max(0.0, declined - expected) / declined if declined else 0.0
+    excess_volume = lost_volume * excess_share
+
+    low_loss = excess_volume * PERMANENT_LOSS_RATE[0] * COMMISSION_RATE[0]
+    high_loss = excess_volume * PERMANENT_LOSS_RATE[1] * COMMISSION_RATE[1]
     return {
         "unrecovered_orders": lost_orders,
         "unrecovered_volume_try": round(lost_volume, 2),
+        "excess_volume_try": round(excess_volume, 2),
         "estimated_fee_loss_range_try": (round(low_loss, 2), round(high_loss, 2)),
     }
 
@@ -292,6 +300,7 @@ def run_root_cause():
 
         fin = estimate_financial_impact(conn, inc)
         print(f"  Kurtarılamayan sipariş : {fin['unrecovered_orders']} adet (Hacim: {fin['unrecovered_volume_try']:,.2f} TL)")
+        print(f"  Krize atfedilen hacim : {fin['excess_volume_try']:,.2f} TL")
         print(
             f"  Tahmini komisyon kaybı : {fin['estimated_fee_loss_range_try'][0]:,.2f} TL "
             f"- {fin['estimated_fee_loss_range_try'][1]:,.2f} TL"
