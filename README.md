@@ -71,6 +71,36 @@ tests/test_pipeline.py: pytest checks for the pipeline
 - **Test fixtures:** Some tests depend on a local `data/bank_data.db` and pass without checking anything if it is missing.
 - **Production readiness:** SQLite simulation only; no live ingestion, schema contracts or concurrency controls.
 
+## Business Framing
+
+Raw decline rates in payment systems rarely speak for themselves. A single elevated hour does not automatically mean an outage, and a localized failure can echo across aggregate dashboards. In this project, the business problem was framed around three operational realities:
+
+- **Alert fatigue vs. missed outages:** Waking on-call engineers for small, low-volume fluctuations erodes trust in monitoring; missing sustained degradations carries direct revenue and SLA risk.
+- **Actionable triage:** Knowing "something is off" is not enough—teams need scope, category, and component attribution (such as channel, app version, or issuer/bank surface) to act quickly.
+- **True financial impact:** A payment that fails on a first attempt and succeeds on a retry is not the same as unrecovered order loss.
+
+## Challenges & Engineering Iterations
+
+| Challenge | Why It Mattered | Resolution |
+| :--- | :--- | :--- |
+| **Low-volume night false positives** | Small sample sizes during off-peak hours produced high Z-scores from just a few extra declines. | Combined dynamic baseline windowing (`MIN_SAMPLE_SIZE = 100`), volume/excess thresholds (`MIN_EXCESS_DECLINES = 5`, `MIN_HOUR_DECLINES = 3`), and consecutive-hour confirmation (`CONSECUTIVE_HOURS_REQUIRED = 2`). |
+| **Baseline feedback loops** | Ongoing outages leaking into historical windows risked turning a fault into the "new normal." | Excluded alerted hours from subsequent baseline calculations. |
+| **Cross-scope double counting** | Child-channel incidents naturally rippled into aggregate `ALL` totals, inflating false-positive counts. | Introduced `ALL_SHADOW` classification so aggregate reflections are tracked separately from standalone false alarms. |
+| **Overstated loss estimates** | Retried orders that eventually succeeded distorted unrecovered loss reporting. | Enforced SQL-level filtering so recovered (`SUCCESS`) attempts are excluded from unrecovered order loss metrics. |
+| **Packaging & environment friction** | Direct script execution, `uv`/`.venv` setup, and import paths caused `ModuleNotFoundError` issues. | Standardized package-relative imports (`src.*`), isolated `.venv` execution, and `pytest` coverage across core edge cases. |
+
+## Key Questions That Shaped the Design
+
+1. **Is this statistically notable or operationally material?** Led to pairing the one-sided two-proportion Z-test with explicit excess-decline and consecutive-hour gates.
+2. **Is the historical comparison actually healthy?** Motivated same-hour seasonality preservation and excluding alerted hours from future baselines.
+3. **What does a duplicate signal across scopes buy the on-call team?** Resulted in `ALL_SHADOW` separation so precision reflects real triage burden.
+4. **How much value was truly unrecovered?** Shaped retry-aware SQL accounting rather than naive decline totals.
+5. **How do we know changes actually improved the system?** Anchored iteration in `evaluate.py` (`TP`, `FP`, `ALL_SHADOW`, `Recall`, `Precision`, `TTD`) and `pytest` regression checks.
+
+## How I Use This Project for Growth
+
+Beyond implementing a detector, I treat `finguard-anomaly-agent` as a deliberate lab for analytical judgment: translating ambiguous operational symptoms into falsifiable hypotheses, questioning my own assumptions (baselines, shadows, retries), and verifying every trade-off with reproducible metrics before expanding scope.
+
 ## Roadmap (`v1.1+`)
 
 - Isolated test databases with `tmp_path`
